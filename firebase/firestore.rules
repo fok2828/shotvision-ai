@@ -1,0 +1,252 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: users
+    // Document ID: {userId} (must match request.auth.uid)
+    // Fields:
+    //   - displayName: string (required, 1..100 chars)
+    //   - email: string (required, valid email format, <= 320 chars)
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - preferredHand: string (optional, 1..32 chars)
+    //
+    // Collection: users/{userId}/courtPresets
+    // Document ID: {presetId}
+    // Fields:
+    //   - name: string (required, 1..100 chars)
+    //   - calibrationPoints: list (required, exactly 4 items)
+    //   - hoopBbox: map (required, <= 10 keys)
+    //   - createdAt: timestamp (required, immutable on update)
+    //
+    // Collection: users/{userId}/sessions
+    // Document ID: {sessionId}
+    // Fields:
+    //   - title: string (required, 1..200 chars)
+    //   - videoUrl: string (required, valid http/https/gs URI, <= 2048 chars)
+    //   - status: string (required, 'processing' | 'completed' | 'failed')
+    //   - createdAt: timestamp (required, immutable on update)
+    //   - totalShots: int (optional, 0..100000)
+    //   - madeShots: int (optional, 0..totalShots; requires totalShots)
+    //   - fgPercentage: number (optional, 0..100)
+    //   - avgReleaseSpeed: number (optional, 0..100)
+    //   - avgReleaseArc: number (optional, 0..90)
+    //   - avgArmAngle: number (optional, 0..180)
+    //   - avgKneeAngle: number (optional, 0..180)
+    //   - avgReleaseHeightCm: number (optional, 0..400)
+    //   - avgJumpHeightCm: number (optional, 0..200)
+    //   - formConsistencyScore: number (optional, 0..100)
+    //
+    // Collection: users/{userId}/sessions/{sessionId}/shots
+    // Document ID: {shotId}
+    // Fields:
+    //   - shotIndex: int (required, 0..100000)
+    //   - made: bool (required)
+    //   - outcomeType: string (required, 'swish' | 'bank' | 'rim_miss' | 'airball')
+    //   - releaseSpeedMs: number (required, 0..100)
+    //   - armAngleDeg: number (required, 0..180)
+    //   - releaseArcDeg: number (required, 0..90)
+    //   - kneeBendDeg: number (required, 0..180)
+    //   - kineticSyncScore: number (required, 0..100)
+    //   - releaseHeightCm: number (required, 0..400)
+    //   - jumpHeightCm: number (required, 0..200)
+    //   - lateralDeviationDeg: number (required, -90..90)
+    //   - lateralDeviationDirection: string (required, 'left' | 'right' | 'center')
+    //   - courtX: number (required, -100..1000)
+    //   - courtY: number (required, -100..1000)
+    //   - timestampSec: number (required, 0..86400)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() <= 320 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    function isValidMediaUrl(url) {
+      return url is string &&
+        url.size() <= 2048 &&
+        (url.matches("^https://.*") ||
+         url.matches("^http://.*") ||
+         url.matches("^gs://.*"));
+    }
+
+    function isNumberInRange(val, minVal, maxVal) {
+      return val is number && val >= minVal && val <= maxVal;
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) || isNumberInRange(data[field], minVal, maxVal);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidUser(data) {
+      return hasOnlyAllowedFields(['displayName', 'email', 'createdAt', 'preferredHand']) &&
+        hasRequiredFields(['displayName', 'email', 'createdAt']) &&
+        isValidString(data.displayName, 1, 100) &&
+        isValidEmail(data.email) &&
+        data.createdAt is timestamp &&
+        isValidOptionalString(data, 'preferredHand', 1, 32);
+    }
+
+    function isValidCourtPreset(data) {
+      return hasOnlyAllowedFields(['name', 'calibrationPoints', 'hoopBbox', 'createdAt']) &&
+        hasRequiredFields(['name', 'calibrationPoints', 'hoopBbox', 'createdAt']) &&
+        isValidString(data.name, 1, 100) &&
+        data.calibrationPoints is list &&
+        data.calibrationPoints.size() == 4 &&
+        data.hoopBbox is map &&
+        data.hoopBbox.size() <= 10 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSession(data) {
+      return hasOnlyAllowedFields([
+          'title', 'videoUrl', 'status', 'totalShots', 'madeShots',
+          'fgPercentage', 'avgReleaseSpeed', 'avgReleaseArc', 'avgArmAngle',
+          'avgKneeAngle', 'avgReleaseHeightCm', 'avgJumpHeightCm',
+          'formConsistencyScore', 'createdAt'
+        ]) &&
+        hasRequiredFields(['title', 'videoUrl', 'status', 'createdAt']) &&
+        isValidString(data.title, 1, 200) &&
+        isValidMediaUrl(data.videoUrl) &&
+        data.status is string &&
+        data.status in ['processing', 'completed', 'failed'] &&
+        data.createdAt is timestamp &&
+        (!( 'totalShots' in data ) || isIntInRange(data.totalShots, 0, 100000)) &&
+        (!( 'madeShots' in data ) || (
+          isIntInRange(data.madeShots, 0, 100000) &&
+          'totalShots' in data &&
+          data.totalShots is int &&
+          data.madeShots <= data.totalShots
+        )) &&
+        isOptionalNumberInRange(data, 'fgPercentage', 0, 100) &&
+        isOptionalNumberInRange(data, 'avgReleaseSpeed', 0, 100) &&
+        isOptionalNumberInRange(data, 'avgReleaseArc', 0, 90) &&
+        isOptionalNumberInRange(data, 'avgArmAngle', 0, 180) &&
+        isOptionalNumberInRange(data, 'avgKneeAngle', 0, 180) &&
+        isOptionalNumberInRange(data, 'avgReleaseHeightCm', 0, 400) &&
+        isOptionalNumberInRange(data, 'avgJumpHeightCm', 0, 200) &&
+        isOptionalNumberInRange(data, 'formConsistencyScore', 0, 100);
+    }
+
+    function isValidShot(data) {
+      return hasOnlyAllowedFields([
+          'shotIndex', 'made', 'outcomeType', 'releaseSpeedMs',
+          'armAngleDeg', 'releaseArcDeg', 'kneeBendDeg', 'kineticSyncScore',
+          'releaseHeightCm', 'jumpHeightCm', 'lateralDeviationDeg',
+          'lateralDeviationDirection', 'courtX', 'courtY', 'timestampSec'
+        ]) &&
+        hasRequiredFields([
+          'shotIndex', 'made', 'outcomeType', 'releaseSpeedMs',
+          'armAngleDeg', 'releaseArcDeg', 'kneeBendDeg', 'kineticSyncScore',
+          'releaseHeightCm', 'jumpHeightCm', 'lateralDeviationDeg',
+          'lateralDeviationDirection', 'courtX', 'courtY', 'timestampSec'
+        ]) &&
+        isIntInRange(data.shotIndex, 0, 100000) &&
+        data.made is bool &&
+        data.outcomeType is string &&
+        data.outcomeType in ['swish', 'bank', 'rim_miss', 'airball'] &&
+        isNumberInRange(data.releaseSpeedMs, 0, 100) &&
+        isNumberInRange(data.armAngleDeg, 0, 180) &&
+        isNumberInRange(data.releaseArcDeg, 0, 90) &&
+        isNumberInRange(data.kneeBendDeg, 0, 180) &&
+        isNumberInRange(data.kineticSyncScore, 0, 100) &&
+        isNumberInRange(data.releaseHeightCm, 0, 400) &&
+        isNumberInRange(data.jumpHeightCm, 0, 200) &&
+        isNumberInRange(data.lateralDeviationDeg, -90, 90) &&
+        data.lateralDeviationDirection is string &&
+        data.lateralDeviationDirection in ['left', 'right', 'center'] &&
+        isNumberInRange(data.courtX, -100, 1000) &&
+        isNumberInRange(data.courtY, -100, 1000) &&
+        isNumberInRange(data.timestampSec, 0, 86400);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUser(request.resource.data);
+      allow update: if isOwner(userId) &&
+        isValidUser(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if isOwner(userId);
+
+      match /courtPresets/{presetId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCourtPreset(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidCourtPreset(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isOwner(userId);
+      }
+
+      match /sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidSession(request.resource.data);
+        allow update: if isOwner(userId) &&
+          isValidSession(request.resource.data) &&
+          areImmutableFieldsUnchanged(['createdAt']);
+        allow delete: if isOwner(userId);
+
+        match /shots/{shotId} {
+          allow read: if isOwner(userId);
+          allow create: if isOwner(userId) && isValidShot(request.resource.data);
+          allow update: if isOwner(userId) && isValidShot(request.resource.data);
+          allow delete: if isOwner(userId);
+        }
+      }
+    }
+
+    // Default deny-all fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
